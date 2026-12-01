@@ -4,6 +4,9 @@ Both scripts returned an empty list for a procedural asset, for textures
 already at the smallest resolution, for textures that did not shrink and,
 in the non-HDR script, for a failed save, so the caller could not tell an
 asset that needs no resolutions from one whose generation broke.
+
+The HDR script reads its image with OpenImageIO, which only Blender bundles;
+its outcomes are tested in .tests/blender/test_resolutions_hdr.py.
 """
 
 from __future__ import annotations
@@ -32,7 +35,6 @@ def _load_bg_script(name: str) -> Any:
 
 
 resolutions_bg = _load_bg_script("resolutions_bg_blender")
-resolutions_bg_hdr = _load_bg_script("resolutions_bg_blender_hdr")
 
 DATA = {"file_path": "asset.blend", "result_filepath": "result.json", "asset_data": {}}
 
@@ -155,29 +157,6 @@ class ResolutionsOutcomeTests(unittest.TestCase):
             self.assertRaises(PermissionError),
         ):
             resolutions_bg.generate_lower_resolutions(DATA)
-
-
-class HdrResolutionsOutcomeTests(unittest.TestCase):
-    def test_an_hdr_that_cannot_be_loaded_is_raised(self) -> None:
-        load = mock.Mock(side_effect=RuntimeError("Error: Cannot read 'sky.hdr'"))
-        with (
-            mock.patch.object(bpy.data, "images", types.SimpleNamespace(load=load)),
-            self.assertRaisesRegex(RuntimeError, "sky.hdr"),
-        ):
-            resolutions_bg_hdr.generate_lower_resolutions({**DATA, "file_path": "sky.hdr"})
-
-    def test_an_hdr_whose_variants_never_shrink_is_an_error(self) -> None:
-        hdr = types.SimpleNamespace(size=(1024, 1024))
-        with (
-            mock.patch.object(bpy.data, "images", types.SimpleNamespace(load=mock.Mock(return_value=hdr))),
-            mock.patch.object(resolutions_bg_hdr.image_utils, "img_save_as"),
-            mock.patch.object(resolutions_bg_hdr.image_utils, "downscale"),
-            mock.patch.object(os.path, "getsize", return_value=1000),
-            mock.patch.object(os.path, "exists", return_value=True),
-        ):
-            outcome = resolutions_bg_hdr.generate_lower_resolutions({**DATA, "file_path": "sky.hdr"})
-
-        self.assertEqual(outcome, {"error": "no-size-gain"})
 
 
 if __name__ == "__main__":
