@@ -82,6 +82,11 @@ class ResolutionsOutcomeTests(unittest.TestCase):
         ):
             return resolutions_bg.generate_lower_resolutions(DATA)
 
+    def test_the_asset_blend_is_opened_with_its_scripts_disabled(self) -> None:
+        resolutions_bg._open_asset_blend("asset.blend")
+
+        bpy.ops.wm.open_mainfile.assert_called_once_with(filepath="asset.blend", use_scripts=False)
+
     def test_an_asset_without_images_is_procedural(self) -> None:
         self.assertEqual(resolutions_bg.generate_lower_resolutions(DATA), {"not_applicable": "procedural"})
 

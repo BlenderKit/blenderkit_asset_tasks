@@ -293,7 +293,7 @@ def _open_asset_blend(file_path: str) -> None:
     Args:
         file_path: Absolute path to the asset .blend file.
     """
-    bpy.ops.wm.open_mainfile(filepath=file_path)
+    bpy.ops.wm.open_mainfile(filepath=file_path, use_scripts=False)
     _free_all_image_buffers()
     logger.info("Opened %s and freed image buffers", file_path)
     _log_ram_usage()
