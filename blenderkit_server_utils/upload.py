@@ -188,6 +188,8 @@ def upload_file(upload_data: dict[str, Any], f: dict[str, Any]) -> bool:
                 upload = response.json()
             session = requests.Session()
             session.trust_env = True
+            # The server signs the Content-Type into the presigned URL (Blendkit-server
+            # #4799) and names it in s3UploadHeaders; a PUT without it is refused by S3.
             upload_response = session.put(
                 upload["s3UploadUrl"],
                 data=UploadInChunks(
@@ -195,6 +197,7 @@ def upload_file(upload_data: dict[str, Any], f: dict[str, Any]) -> bool:
                     chunk_size,
                     f["type"],
                 ),
+                headers=upload.get("s3UploadHeaders", {"Content-Type": "application/octet-stream"}),
                 stream=True,
                 verify=True,
                 timeout=REQUEST_TIMEOUT_SECONDS,
