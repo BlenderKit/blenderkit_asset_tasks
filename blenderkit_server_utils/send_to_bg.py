@@ -363,6 +363,7 @@ def _build_command(
         binary_path,
         "--background",
         "--factory-startup",
+        "--disable-autoexec",
         "-noaudio",
         template_file_path,
         "--python-exit-code",

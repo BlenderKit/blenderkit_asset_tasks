@@ -43,6 +43,11 @@ class BuildCommandTests(unittest.TestCase):
             ["--python-exit-code", str(send_to_bg.SCRIPT_EXCEPTION_RETURNCODE)],
         )
 
+    def test_scripts_inside_the_blend_are_never_run(self) -> None:
+        command = send_to_bg._build_command("blender", "asset.blend", "script.py", "data.json", addons="")
+
+        self.assertLess(command.index("--disable-autoexec"), command.index("asset.blend"))
+
     def test_a_preload_script_runs_before_the_blend_is_opened(self) -> None:
         command = send_to_bg._insert_preload(
             send_to_bg._build_command("blender", "asset.blend", "script.py", "data.json", addons=""),
