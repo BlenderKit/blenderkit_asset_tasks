@@ -109,6 +109,7 @@ uv sync --group dev  # Install dev dependencies
 - `sync_TwinBru_library.py` - Synchronize with TwinBru library
 
 ### Testing Scripts
+- `fetch_addon.py` - Find an add-on and resolve its download link for the smoke test (the only step with the API key)
 - `test_addon.py` - Smoke test for Blender add-ons
 - `test_addon_report.py` - Generate test reports from addon test results
 
@@ -289,6 +290,7 @@ Run tests using the provided utilities:
 python .scripts/run_unittests_in_blender.py
 
 # Test addon functionality
+python fetch_addon.py
 python test_addon.py
 ```
 or run actions defined in `.vscode/launch.json`
@@ -323,8 +325,12 @@ Better way is to edit `pyproject.toml` an re-run `project_setup.bat`
 #### webhook_process_asset.yml
 This job handles generation of resolutions and gltf files.
 
-#### webhook_test_addon.yml - test_addon.py & test_addon_report.py
+#### webhook_process_addon.yml - fetch_addon.py, test_addon.py & test_addon_report.py
 Workflow to do smoke tests of add-ons.
+The workflow splits the work into jobs, each with only the access it needs:
+`fetch_addon.py` resolves the add-on's download link with the API key; the job running
+`test_addon.py` gets no secrets and a read-only token; `test_addon_report.py` checks the results and posts them.
+`.tests/unittests/test_addon_workflow_isolation.py` keeps it that way.
 Script test_addon.py prints informations about progress to console, and also at the end generates a .JSON file containing the test results.
 Test results are saved into `./temp/test_addon_results.json`.
 

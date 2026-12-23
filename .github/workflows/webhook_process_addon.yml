@@ -15,31 +15,68 @@ on:
   repository_dispatch:
     types: [process-addon]
 
+# Each job gets only what it needs: fetch_addon has the download key, the job that runs the
+# add-on has no keys and a read-only token, and the reporting job checks the results it reads.
+permissions: {}
+
 env:
   BLENDERKIT_SERVER: 'https://www.blenderkit.com'
-  BLENDERKIT_API_KEY: '${{ secrets.BLENDERKIT_API_KEY }}'
-  TEXTYBOT_API_KEY: '${{ secrets.TEXTYBOT_API_KEY }}' # for commenting
-  BLENDER_PATH: /home/headless/blender/blender
   ASSET_BASE_ID: ${{ github.event.inputs.asset_base_id || github.event.client_payload.asset_base_id }}
 
 jobs:
+  fetch_addon:
+    runs-on: ubuntu-latest
+    if: (github.event.inputs.verification_status == 'uploaded' || github.event.client_payload.verification_status == 'uploaded') && (github.event.inputs.is_private != 'true' && github.event.client_payload.is_private != 'true')
+    permissions:
+      contents: read
+    outputs:
+      addon: ${{ steps.fetch.outputs.addon }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r requirements.txt
+      - name: Resolve the add-on's download link
+        id: fetch
+        env:
+          BLENDERKIT_API_KEY: ${{ secrets.BLENDERKIT_API_KEY }}
+        run: |
+          python3 fetch_addon.py
+          printf 'addon=%s\n' "$(cat temp/addon.json)" >> "$GITHUB_OUTPUT"
+
   test_addon_in_blender:
+    needs: fetch_addon
     # On ubuntu-26.04 runners setup-python's Python cannot load ssl inside this container (pip finds no packages, 7 Nov 2026).
     runs-on: ubuntu-24.04
+    # Runs take about 2 minutes; without a limit an add-on that hangs holds seven runners for six hours.
+    timeout-minutes: 30
     continue-on-error: true
-    if: (github.event.inputs.verification_status == 'uploaded' || github.event.client_payload.verification_status == 'uploaded') && (github.event.inputs.is_private != 'true' && github.event.client_payload.is_private != 'true')
+    # Runs the uploaded add-on: never give this job a secret or a write permission (.tests/unittests/test_addon_workflow_isolation.py).
+    permissions:
+      contents: read
     strategy:
       matrix:
         version: [4.2, 4.3, 4.4, 4.5, 5.0, 5.1, 5.2]
     container: ghcr.io/blenderkit/headless-blender:blender-${{ matrix.version }}
+    env:
+      BLENDER_PATH: /home/headless/blender/blender
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install lsb-release
         run: apt-get update && apt-get install -y lsb-release python3-pip
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: python3 -m pip install -r requirements.txt
+      - name: Take over the add-on data
+        env:
+          ADDON: ${{ needs.fetch_addon.outputs.addon }}
+        run: mkdir -p temp && printf '%s' "$ADDON" > temp/addon.json
       - name: Run TEST script
         run: python3 test_addon.py
       - name: Upload results as artifact
@@ -53,11 +90,16 @@ jobs:
     needs: test_addon_in_blender
     if: ${{ needs.test_addon_in_blender.result != 'skipped' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Download all test artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: blender-*
           path: temp
       - name: list results
         run: tree temp
@@ -66,4 +108,6 @@ jobs:
           python-version: '3.12'
       - run: python3 -m pip install -r requirements.txt
       - name: Report test results
+        env:
+          TEXTYBOT_API_KEY: ${{ secrets.TEXTYBOT_API_KEY }} # for commenting
         run: python test_addon_report.py
