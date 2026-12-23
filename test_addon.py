@@ -4,8 +4,9 @@ Note:
 - Potential future improvement: run `blender --command extension validate`.
 - Figure out how to propagate success/failure to an aggregating workflow that posts a comment.
 
+Run ``fetch_addon.py`` first: it writes the add-on's data and download link. This script needs no API key.
+
 Required environment variables:
-- BLENDERKIT_API_KEY: API key used for downloading the asset.
 - ASSET_BASE_ID: Base ID of the add-on asset to test.
 - BLENDER_PATH: Path to the Blender binary to run in background.
 """
@@ -20,29 +21,28 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from blenderkit_server_utils import config, download, log, search, send_to_bg, utils
+from blenderkit_server_utils import config, download, log, send_to_bg, utils
+from fetch_addon import ADDON_FILE
 
 logger = log.create_logger(__name__)
 
-utils.raise_on_missing_env_vars(["BLENDERKIT_API_KEY", "ASSET_BASE_ID", "BLENDER_PATH"])
+utils.raise_on_missing_env_vars(["ASSET_BASE_ID", "BLENDER_PATH"])
 
 
-def test_addon(addon_data: dict[str, Any], api_key: str, binary_path: str) -> tuple[bool, dict[str, str]]:
+def test_addon(addon_data: dict[str, Any], binary_path: str) -> tuple[bool, dict[str, str]]:
     """Test the add-on using background Blender steps defined in ``test_addon_bg.py``.
 
     Args:
-        addon_data: Asset data of the add-on to be tested.
-        api_key: API key used for downloading the asset.
+        addon_data: Data of the add-on to be tested, including its download link.
         binary_path: Path to Blender binary to run in background.
 
     Returns:
         A tuple: (all_tests_ok, results_dict). The results dict maps test names to error messages ("" for OK).
     """
-    addon_file_path = download.download_asset(
+    addon_file_path = download.download_asset_file(
         addon_data,
-        api_key=api_key,
+        resolution=download.ZIP_FILETYPE,
         directory=tempfile.gettempdir(),
-        filetype="zip_file",
     )
     if not addon_file_path:
         logger.error("Asset file not found or download failed for %s", addon_data.get("name"))
@@ -88,19 +88,27 @@ def blender_validate_extension() -> None:
     pass  # noqa: PIE790
 
 
+def read_addon(file: Path) -> dict[str, Any]:
+    """Read the add-on data written by ``fetch_addon.py``.
+
+    Args:
+        file: Path of the JSON file with the add-on data.
+
+    Raises:
+        RuntimeError: If the data are missing or belong to another add-on.
+
+    Returns:
+        Asset data of the add-on to be tested.
+    """
+    addon: dict[str, Any] = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
+    if addon.get("assetBaseId") != config.ASSET_BASE_ID:
+        raise RuntimeError(f"{file} has no data for add-on {config.ASSET_BASE_ID}, run fetch_addon.py first")
+    return addon
+
+
 def main() -> None:
     """Run the add-on smoke test and emit a JSON result file for CI consumption."""
-    params = {"asset_base_id": config.ASSET_BASE_ID, "asset_type": "addon"}
-    addons = search.get_search_paginated(params, api_key=config.BLENDERKIT_API_KEY)
-    if len(addons) == 0:
-        raise RuntimeError("Addon not found in the database")
-
-    # One result is expected, but we log all found for transparency
-    for i, asset in enumerate(addons, start=1):
-        logger.info("%s. %s: %s (%s)", i, asset.get("assetType"), asset.get("name"), asset.get("url"))
-
-    # We just take 1st result
-    test_ok, test_results = test_addon(addons[0], config.BLENDERKIT_API_KEY, binary_path=config.BLENDER_PATH)
+    test_ok, test_results = test_addon(read_addon(ADDON_FILE), binary_path=config.BLENDER_PATH)
 
     output_file = Path("temp/test_addon_results.json")
     output_file.parent.mkdir(exist_ok=True)
