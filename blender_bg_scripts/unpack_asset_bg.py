@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -21,6 +22,7 @@ from functools import lru_cache
 from typing import Any
 
 import bpy
+import certifi
 
 # Path injection so Blender can import our utils when running in background
 dir_path = os.path.dirname(os.path.realpath(__file__))
@@ -343,7 +345,9 @@ def _download_thumbnail(url: str) -> str:
         req = urllib.request.Request(url)  # noqa: S310  # nosec B310 - scheme restricted to http(s) above
         req.add_header("User-Agent", "BlenderKit")
         req.add_header("Accept", "image/*")
-        with urllib.request.urlopen(req, timeout=15) as response, open(target_path, "wb") as handle:  # noqa: S310  # nosec B310
+        # Blender 3.x's OpenSSL has no CA store; 4.0+ only works because it points SSL_CERT_FILE at certifi.
+        context = ssl.create_default_context(cafile=certifi.where())
+        with urllib.request.urlopen(req, timeout=15, context=context) as response, open(target_path, "wb") as handle:  # noqa: S310  # nosec B310
             handle.write(response.read())
     except (urllib.error.URLError, OSError):
         logger.exception("Failed to download thumbnail from %s", url)

@@ -52,6 +52,9 @@ _EMBEDDED_LINE_RE = re.compile(
     r"(?P<msg>.*)$",
 )
 
+# Job logs are public: requests puts the URL into its exception text, and a presigned URL's query is its signature.
+_URL_QUERY_RE = re.compile(r"\?[^\s'\"()<>]*=[^\s'\"()<>]*")
+
 
 class _TaskLogFormatter(logging.Formatter):
     """Custom formatter that also de-duplicates nested pre-formatted lines.
@@ -112,7 +115,10 @@ class _TaskLogFormatter(logging.Formatter):
         func_name = inner_func or record.funcName
         line_no = inner_line if inner_line is not None else record.lineno
 
-        return f"{ts}.{millis:03d} | {recorded_level:>5} | {func_name} | {line_no} | {collapsed_msg}"
+        line = f"{ts}.{millis:03d} | {recorded_level:>5} | {func_name} | {line_no} | {collapsed_msg}"
+        if record.exc_info:
+            line = f"{line}\n{_URL_QUERY_RE.sub('?<redacted>', self.formatException(record.exc_info))}"
+        return line
 
 
 def _derive_caller_info(stack_level: int = CALLER_STACK_LEVEL) -> tuple[str, str, int]:
