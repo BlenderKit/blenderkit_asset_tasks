@@ -184,6 +184,43 @@
         },
 
         {
+            "name": "[TASK] Regenerate BLENDKIT PROXORs",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/.scripts/get_authors_assets.py",
+            "cwd": "${workspaceFolder}/",
+            "console": "integratedTerminal",
+            "envFile": "${workspaceFolder}/.env",
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}",
+                "BLENDERKIT_SERVER": "https://www.blenderkit.com",
+                "MAX_ASSET_COUNT": "1000000",
+                "PROXOR_MAX_CONCURRENCY": "4",
+                // "True" only writes the files to temp/proxors; "False" uploads them
+                "SKIP_UPDATE": "True"
+            }
+        },
+
+        {
+            "name": "[TASK] Regenerate ALL PROXORs",
+            "type": "debugpy",
+            "request": "launch",
+            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "program": "${workspaceFolder}/generate_proxors.py",
+            "cwd": "${workspaceFolder}/",
+            "console": "integratedTerminal",
+            "envFile": "${workspaceFolder}/.env",
+            "env": {
+                "BLENDERKIT_SERVER": "https://www.blenderkit.com",
+                "MAX_ASSET_COUNT": "1000000",
+                "PROXOR_MAX_CONCURRENCY": "4",
+                // "True" only writes the files to temp/proxors; "False" uploads them
+                "SKIP_UPDATE": "True"
+            }
+        },
+
+        {
             "name": "[TASK] Generate PROXORs",
             "type": "debugpy",
             "request": "launch",

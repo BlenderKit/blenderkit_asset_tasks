@@ -76,7 +76,7 @@ exclude = [
     ".venv/**",
     "*.pyi",
     "pic_lib.py",
-    "blender_bg_scripts/bl_proxor/**",
+    "bk_proxor",
 ]
 
 
@@ -98,6 +98,9 @@ ignore = [
     "RET504", # https://docs.astral.sh/ruff/rules/unnecessary-assign/
     "TRY003", #
 ]
+
+[tool.ruff.lint.isort]
+known-first-party = ["bk_proxor"] # a submodule, not always checked out
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -163,5 +166,5 @@ arg-type-hints-in-docstring = false
 check-return-types = false
 ignore-private-args = true
 ignore-underscore-args = true
-exclude = "\\.venv|blender_bg_scripts[/\\\\]bl_proxor"
+exclude = "\\.venv|bk_proxor"
 

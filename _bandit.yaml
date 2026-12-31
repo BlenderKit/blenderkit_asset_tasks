@@ -3,6 +3,7 @@ include:
 
 exclude_dirs:
   - "tests"
+  - "bk_proxor"
   - ".venv"
   - "__pycache__"
 

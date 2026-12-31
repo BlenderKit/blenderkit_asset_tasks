@@ -17,6 +17,8 @@ jobs:
     container: ghcr.io/blenderkit/headless-blender:multi-version
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true # bk_proxor
       - name: Run each script in every installed Blender 4.0+
         shell: bash
         run: |

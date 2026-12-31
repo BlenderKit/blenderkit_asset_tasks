@@ -1,0 +1,3 @@
+[submodule "bk_proxor"]
+	path = bk_proxor
+	url = https://github.com/BlenderKit/bk_proxor.git
