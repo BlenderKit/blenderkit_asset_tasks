@@ -4,6 +4,8 @@ A bulk run picks validated assets whose proxor is missing or was uploaded before
 ``PROXOR_CUTOFF_DATE``. The server dates every proxor upload, so finished assets drop
 out of the search and an interrupted run continues where it stopped.
 
+On GitHub Actions the run page lists every processed asset.
+
 With ``SKIP_UPDATE`` nothing is uploaded; the files are kept in ``temp/proxors``.
 """
 
@@ -18,12 +20,13 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 from blenderkit_server_utils import (
     concurrency,
     config,
     download,
+    job_summary,
     log,
     search,
     send_to_bg,
@@ -60,6 +63,14 @@ SOURCE_FILETYPES: tuple[str, ...] = ("resolution_0_5K", "resolution_1K", "resolu
 DONE: str = "done"
 FAILED: str = "failed"
 SKIPPED: str = "skipped"
+
+
+class Result(NamedTuple):
+    """What happened to one asset."""
+
+    asset: Asset
+    outcome: str
+    error: str = ""
 
 
 def _output_path(asset_data: dict[str, Any]) -> str:
@@ -125,7 +136,7 @@ def _publish(asset_data: dict[str, Any], files: list[dict[str, Any]], api_key: s
     upload.delete_parameter_if_present(asset_data, PARAM_ERROR, api_key=api_key)
 
 
-def generate_prxc(asset_data: dict[str, Any], api_key: str, binary_path: str) -> bool:
+def generate_prxc(asset_data: dict[str, Any], api_key: str, binary_path: str) -> str:
     """Generate and upload the proxor of a single asset.
 
     Everything downloaded or generated is deleted afterwards, since a full run covers
@@ -137,13 +148,13 @@ def generate_prxc(asset_data: dict[str, Any], api_key: str, binary_path: str) ->
         binary_path: Blender to use; empty picks the newest stable one in BLENDERS_PATH.
 
     Returns:
-        True when the proxor was generated and published.
+        Why there is no new proxor; empty when it was generated and published.
     """
     with tempfile.TemporaryDirectory(prefix="prxc_", ignore_cleanup_errors=True) as work_dir:
         blend_path = _download_source(asset_data, api_key, work_dir)
         if not blend_path:
             logger.error("Could not download asset %s", asset_data["id"])
-            return False
+            return "could not download the asset"
 
         result_path = os.path.join(work_dir, "prxc_result.json")
         # The .blend is only read, never saved, so a newer Blender than the asset's own is safe.
@@ -158,15 +169,16 @@ def generate_prxc(asset_data: dict[str, Any], api_key: str, binary_path: str) ->
             timeout_seconds=config.PROXOR_JOB_TIMEOUT_SECONDS or None,
         )
         if bg_run.failure or not os.path.exists(result_path):
-            _record_failure(asset_data, bg_run.failure or "no result reported", api_key)
-            return False
+            error = bg_run.failure or "no result reported"
+            _record_failure(asset_data, error, api_key)
+            return error
 
         with open(result_path, encoding="utf-8") as f:
             files = json.load(f)
         # A failed upload is not recorded: the next run should simply try again.
         _publish(asset_data, files, api_key)
     logger.info("Proxor finished for asset %s", asset_data["id"])
-    return True
+    return ""
 
 
 def _bulk_queries() -> list[dict[str, Any]]:
@@ -219,6 +231,33 @@ def find_assets() -> Iterator[Asset]:
                 yield asset
 
 
+def _write_summary(results: list[Result]) -> None:
+    """List the processed assets on the page of the GitHub Actions run, failed ones first.
+
+    Args:
+        results: What happened to each asset.
+    """
+    counts = Counter(result.outcome for result in results)
+    done = "generated, not uploaded" if SKIP_UPDATE else "uploaded"
+    labels = {FAILED: "failed", DONE: done, SKIPPED: "skipped"}
+    lines = ["## Proxors", "", ", ".join(f"**{counts[outcome]}** {label}" for outcome, label in labels.items()), ""]
+    for outcome, label in labels.items():
+        rows = [
+            [
+                job_summary.asset_link(asset.get("name", ""), asset["assetBaseId"]),
+                job_summary.cell(asset.get("assetType", "")),
+                job_summary.cell((asset.get("author") or {}).get("fullName", "")),
+                *([job_summary.cell(error)] if outcome == FAILED else []),
+            ]
+            for asset, result_outcome, error in results
+            if result_outcome == outcome
+        ]
+        if rows:
+            header = ["Asset", "Type", "Author", *(["Error"] if outcome == FAILED else [])]
+            lines += [f"### {label.capitalize()}", "", *job_summary.table(header, rows), ""]
+    job_summary.write(lines)
+
+
 def process_assets(assets: Iterator[dict[str, Any]], api_key: str, binary_path: str) -> Counter[str]:
     """Generate the proxors of all assets, several at a time.
 
@@ -235,6 +274,7 @@ def process_assets(assets: Iterator[dict[str, Any]], api_key: str, binary_path: 
     budget = config.PROCESS_TIME_BUDGET_SECONDS
     deadline = time.monotonic() + budget
     counts: Counter[str] = Counter()
+    results: list[Result] = []
     lock = threading.Lock()
 
     def within_budget() -> Iterator[dict[str, Any]]:
@@ -245,16 +285,19 @@ def process_assets(assets: Iterator[dict[str, Any]], api_key: str, binary_path: 
             yield asset
 
     def work(asset_data: dict[str, Any]) -> None:
-        outcome = FAILED
+        outcome, error = FAILED, ""
         try:
             if SKIP_UPDATE and not config.ASSET_BASE_IDS and os.path.exists(_output_path(asset_data)):
                 outcome = SKIPPED
-            elif generate_prxc(asset_data, api_key, binary_path):
-                outcome = DONE
-        except Exception:
+            else:
+                error = generate_prxc(asset_data, api_key, binary_path)
+                outcome = FAILED if error else DONE
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
             logger.exception("Proxor job crashed for asset %s", asset_data.get("id"))
         with lock:
             counts[outcome] += 1
+            results.append(Result(asset_data, outcome, error))
             logger.info(
                 "Progress: %d done, %d failed, %d skipped (%s %s: %s)",
                 counts[DONE],
@@ -265,12 +308,17 @@ def process_assets(assets: Iterator[dict[str, Any]], api_key: str, binary_path: 
                 outcome,
             )
 
-    concurrency.run_asset_threads(
-        within_budget(),
-        worker=work,
-        max_concurrency=config.PROXOR_MAX_CONCURRENCY,
-        logger=logger,
-    )
+    try:
+        concurrency.run_asset_threads(
+            within_budget(),
+            worker=work,
+            max_concurrency=config.PROXOR_MAX_CONCURRENCY,
+            logger=logger,
+        )
+    finally:
+        # Also after a failed search, which ends the run halfway.
+        with lock:
+            _write_summary(results)
     return counts
 
 
