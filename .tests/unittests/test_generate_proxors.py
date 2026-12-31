@@ -55,6 +55,11 @@ class ProxorTestCase(unittest.TestCase):
         self.download = self._patch(download, "download_asset", side_effect=self._download)
         self.send_to_bg = self._patch(send_to_bg, "send_to_bg", side_effect=self._blender)
         self.work_dirs: list[str] = []
+        self.summary_path = os.path.join(self.output_dir.name, "summary.md")
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GITHUB_STEP_SUMMARY", None)
 
     def _patch(self, target: Any, name: str, **kwargs: Any) -> Any:
         patch = mock.patch.object(target, name, **kwargs)
@@ -78,7 +83,7 @@ class GenerateTests(ProxorTestCase):
     def test_uploads_then_clears_the_old_error_and_the_disk(self) -> None:
         asset = _asset("a", "blend", prxcGeneratedError="crashed")
 
-        self.assertTrue(generate_proxors.generate_prxc(asset, "key", ""))
+        self.assertEqual(generate_proxors.generate_prxc(asset, "key", ""), "")
 
         ((files, _asset_data), _kwargs) = self.upload.call_args
         self.assertEqual([f["type"] for f in files], ["prxc"])
@@ -94,13 +99,15 @@ class GenerateTests(ProxorTestCase):
     def test_falls_back_to_the_original_when_a_resolution_cannot_be_downloaded(self) -> None:
         self.download.side_effect = lambda _a, *, filetype, directory, **_k: directory if filetype == "blend" else None
 
-        self.assertTrue(generate_proxors.generate_prxc(_asset("a", "blend", "resolution_1K"), "key", ""))
+        self.assertEqual(generate_proxors.generate_prxc(_asset("a", "blend", "resolution_1K"), "key", ""), "")
 
     def test_a_blender_failure_is_recorded_and_not_uploaded(self) -> None:
         self.send_to_bg.side_effect = None
         self.send_to_bg.return_value = send_to_bg.BlenderRun(22)
 
-        self.assertFalse(generate_proxors.generate_prxc(_asset("a", "blend"), "key", ""))
+        error = generate_proxors.generate_prxc(_asset("a", "blend"), "key", "")
+
+        self.assertEqual(error, "bg_returncode=22")
 
         self.assertEqual(self.patch_parameter.call_args.kwargs["param_name"], "prxcGeneratedError")
         self.upload.assert_not_called()
@@ -108,7 +115,7 @@ class GenerateTests(ProxorTestCase):
     def test_skip_update_keeps_the_file_and_changes_nothing_on_the_server(self) -> None:
         self._patch(generate_proxors, "SKIP_UPDATE", new=True)
 
-        self.assertTrue(generate_proxors.generate_prxc(_asset("a", "blend"), "key", ""))
+        self.assertEqual(generate_proxors.generate_prxc(_asset("a", "blend"), "key", ""), "")
 
         self.assertEqual(os.listdir(self.output_dir.name), ["a.prxc"])
         self.upload.assert_not_called()
@@ -169,6 +176,45 @@ class ProcessAssetsTests(ProxorTestCase):
 
         self.assertEqual(counts["skipped"], 1)
         self.download.assert_not_called()
+
+    def _summary(self, assets: Any) -> str:
+        os.environ["GITHUB_STEP_SUMMARY"] = self.summary_path
+        self._patch(config, "PROXOR_MAX_CONCURRENCY", new=1)
+        try:
+            generate_proxors.process_assets(assets, "key", "")
+        finally:
+            with open(self.summary_path, encoding="utf-8") as f:
+                self.summary = f.read()
+        return self.summary
+
+    def test_the_summary_lists_converted_and_failed_assets(self) -> None:
+        self.upload.side_effect = [None, RuntimeError("refused https://host/file?signature=secret")]
+        oak = {**_asset("a", "blend"), "name": "Oak | <b>old</b>\ntree", "assetType": "model"}
+        oak["author"] = {"fullName": "Jane Doe"}
+
+        summary = self._summary(iter([oak, _asset("b", "blend")]))
+
+        self.assertIn("**1** failed, **1** uploaded, **0** skipped", summary)
+        self.assertIn(r"| [Oak \| \<b\>old\</b\> tree](", summary)
+        self.assertIn("/asset-gallery-detail/a/) | model | Jane Doe |\n", summary)
+        self.assertIn("RuntimeError", summary)
+        self.assertNotIn("secret", summary)
+        self.assertLess(summary.index("### Failed"), summary.index("### Uploaded"))
+
+    def test_the_summary_survives_a_failing_search(self) -> None:
+        def assets() -> Any:
+            yield _asset("a", "blend")
+            raise RuntimeError("search failed")
+
+        with self.assertRaises(RuntimeError):
+            self._summary(assets())
+
+        self.assertIn("/asset-gallery-detail/a/", self.summary)
+
+    def test_a_skip_update_summary_does_not_claim_an_upload(self) -> None:
+        self._patch(generate_proxors, "SKIP_UPDATE", new=True)
+
+        self.assertIn("**1** generated, not uploaded", self._summary(iter([_asset("a", "blend")])))
 
 
 if __name__ == "__main__":

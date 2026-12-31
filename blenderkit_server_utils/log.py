@@ -56,6 +56,18 @@ _EMBEDDED_LINE_RE = re.compile(
 _URL_QUERY_RE = re.compile(r"\?[^\s'\"()<>]*=[^\s'\"()<>]*")
 
 
+def redact_url_queries(text: str) -> str:
+    """Remove the query of every URL in a text that will be public.
+
+    Args:
+        text: Text that may contain presigned URLs.
+
+    Returns:
+        The text with each query replaced.
+    """
+    return _URL_QUERY_RE.sub("?<redacted>", text)
+
+
 class _TaskLogFormatter(logging.Formatter):
     """Custom formatter that also de-duplicates nested pre-formatted lines.
 
@@ -117,7 +129,7 @@ class _TaskLogFormatter(logging.Formatter):
 
         line = f"{ts}.{millis:03d} | {recorded_level:>5} | {func_name} | {line_no} | {collapsed_msg}"
         if record.exc_info:
-            line = f"{line}\n{_URL_QUERY_RE.sub('?<redacted>', self.formatException(record.exc_info))}"
+            line = f"{line}\n{redact_url_queries(self.formatException(record.exc_info))}"
         return line
 
 
@@ -171,4 +183,4 @@ def create_logger(name: str | None = None) -> logging.Logger:
     return logger
 
 
-__all__ = ["create_logger"]
+__all__ = ["create_logger", "redact_url_queries"]
