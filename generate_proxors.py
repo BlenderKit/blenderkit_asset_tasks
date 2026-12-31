@@ -1,18 +1,28 @@
-"""Generate PRXC files.
+"""Regenerate the proxors (.prxc placement previews) of models and printables.
 
-This is a plcaholder script.
+A bulk run picks validated assets whose proxor is missing or was uploaded before
+``PROXOR_CUTOFF_DATE``. The server dates every proxor upload, so finished assets drop
+out of the search and an interrupted run continues where it stopped.
+
+With ``SKIP_UPDATE`` nothing is uploaded; the files are kept in ``temp/proxors``.
 """
+
+from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
+import threading
+import time
+from collections import Counter
+from collections.abc import Iterator
 from typing import Any
 
 from blenderkit_server_utils import (
     concurrency,
     config,
-    datetime_utils,
     download,
     log,
     search,
@@ -25,211 +35,259 @@ logger = log.create_logger(__name__)
 
 utils.raise_on_missing_env_vars(["BLENDERKIT_API_KEY"])
 
-# if BLENDER_PATH is not defined but we have BLENDERS_PATH
-# get latest version from there
-if not config.BLENDER_PATH and config.BLENDERS_PATH:
-    logger.error("BLENDER_PATH not set, checking BLENDERS_PATH, result may be tainted.")
-    latest_version = utils.get_latest_blender_binary_path(config.BLENDERS_PATH)
-    if latest_version:
-        config.BLENDER_PATH = latest_version
-
-if not config.BLENDER_PATH:
+if not config.BLENDER_PATH and not config.BLENDERS_PATH:
     logger.error("At least one of BLENDER_PATH & BLENDERS_PATH must be set.")
     sys.exit(1)
 
+Asset = dict[str, Any]
+"""Asset metadata returned from the search API."""
 
-PAGE_SIZE_LIMIT: int = 100
-PARAM_DATE: str = "last_prxc_upload"
+ASSET_TYPES: str = "model,printable"
+PARAM_LAST_UPLOAD: str = "last_prxc_upload"
+"""Set by the server whenever a prxc file is uploaded."""
+PARAM_ERROR: str = "prxcGeneratedError"
 
 SKIP_UPDATE: bool = config.SKIP_UPDATE
 
+REPO_DIR: str = os.path.dirname(os.path.abspath(__file__))
+PROXOR_GENERATOR: str = os.path.join(REPO_DIR, "bk_proxor", "src", "bk_proxor", "_blender", "generate.py")
+OUTPUT_DIR: str = os.path.join(REPO_DIR, "temp", "proxors")
+"""Where SKIP_UPDATE runs keep the generated files."""
 
-def generate_prxc(asset_data: dict[str, Any], api_key: str, binary_path: str) -> bool:  # noqa: C901
-    """Generate and upload a PRXC file for a single asset.
+# Resolution files hold the same geometry as the original with smaller textures.
+SOURCE_FILETYPES: tuple[str, ...] = ("resolution_0_5K", "resolution_1K", "resolution_2K", "blend")
 
-    Steps:
-    1. Download the asset archive.
-    2. Unpack the asset via a background Blender process.
-    3. Run a background Blender export to produce a PRXC file.
-    4. Upload the generated files and patch an asset parameter on success.
+DONE: str = "done"
+FAILED: str = "failed"
+SKIPPED: str = "skipped"
+
+
+def _output_path(asset_data: dict[str, Any]) -> str:
+    """Return where a SKIP_UPDATE run keeps the proxor of an asset."""
+    return os.path.join(OUTPUT_DIR, f"{asset_data['assetBaseId']}.prxc")
+
+
+def _download_source(asset_data: dict[str, Any], api_key: str, directory: str) -> str | None:
+    """Download the smallest .blend that has the asset's full geometry.
 
     Args:
         asset_data: Asset metadata returned from the search API.
         api_key: API key used for authenticated operations.
-        binary_path: Absolute path to the Blender binary used for background operations.
+        directory: Folder to download into.
 
     Returns:
-        True when the PRXC file was generated and uploaded successfully; False otherwise.
+        Path to the .blend, or None when nothing could be downloaded.
     """
-    error = ""
-    destination_directory = tempfile.gettempdir()
-
-    # Download asset
-    asset_file_path = download.download_asset(asset_data, api_key=api_key, directory=destination_directory)
-
-    if not asset_file_path:
-        logger.error("Asset file not found on path %s", asset_file_path)
-        return False
-
-    # Unpack asset
-    send_to_bg.send_to_bg(
-        asset_data=asset_data,
-        asset_file_path=asset_file_path,
-        script="unpack_asset_bg.py",
-        preload_script=send_to_bg.LIGHT_LOAD_SCRIPT,
-        binary_path=binary_path,
-    )
-
-    # Send to background to generate GLTF
-    temp_folder = tempfile.mkdtemp()
-    result_path = os.path.join(temp_folder, asset_data["assetBaseId"] + "_resdata.json")
-    # should we remove the temp folder after use? yes, we do it in send_to_bg
-    bg_returncode = send_to_bg.send_to_bg(
-        asset_data,
-        asset_file_path=asset_file_path,
-        temp_folder=temp_folder,
-        result_path=result_path,
-        script="prxc_bg_blender.py",
-        binary_path=binary_path,
-    ).returncode
-    if bg_returncode != 0:
-        logger.error(
-            "Background prxc_bg_blender.py exited with non-zero return code %s for asset %s",
-            bg_returncode,
-            asset_data.get("id"),
-        )
-        error += f" bg_returncode={bg_returncode}"
-
-    files: list[dict[str, Any]] | None = None
-    try:
-        with open(result_path, encoding="utf-8") as f:
-            files = json.load(f)
-    except (FileNotFoundError, PermissionError, json.JSONDecodeError, OSError) as exc:
-        logger.exception("Error reading result JSON %s", result_path)
-        error += f" {exc}"
-
-    logger.info("Cleaning up temporary folder %s", temp_folder)
-    if files:
-        logger.info("Generated files: %s", files)
-
-    if files is None:
-        error += " Files are None"
-    elif len(files) == 0:
-        error += " len(files)=0"
-    else:
-        logger.info("Generated files: %s", files)
-
-        if SKIP_UPDATE:
-            logger.info("SKIP_UPDATE is set, not patching the asset.")
-            logger.debug("Generated files: %s", files)
-            opened = utils.open_folder(os.path.dirname(files[0]["file_path"]))
-            if not opened:
-                logger.error("Failed to open folder %s", os.path.dirname(files[0]["file_path"]))
-                utils.cleanup_temp(temp_folder)
-
-            return False
-
-        try:
-            upload.upload_resolutions(files, asset_data, api_key=api_key)
-            today = datetime_utils.today_date_iso()
-            upload.patch_individual_parameter(
-                asset_id=asset_data["id"],
-                param_name=PARAM_DATE,
-                param_value=today,
-                api_key=api_key,
-            )
-            upload.get_individual_parameter(
-                asset_id=asset_data["id"],
-                param_name=PARAM_DATE,
-                api_key=api_key,
-            )
-
-            logger.info("Patched %s=%s for asset %s", PARAM_DATE, today, asset_data.get("id"))
-        except Exception:  # upload module uses requests; narrow errors are internal
-            logger.exception(
-                "Failed to upload resolutions or patch success parameter for asset %s",
-                asset_data.get("id"),
-            )
-            error += " upload/patch failed"
-        else:
-            # Success path
-            utils.cleanup_temp(temp_folder)
-
-            return True
-
-    # Failure path: patch error parameter
-    logger.error(
-        "PRXC format generation failed for asset %s: %s",
-        asset_data.get("id"),
-        error.strip(),
-    )
-
-    utils.cleanup_temp(temp_folder)
-    return False
+    available = {f.get("fileType") for f in asset_data.get("files", [])}
+    for filetype in SOURCE_FILETYPES:
+        # "blend" is always tried, because download_asset falls back to a zip archive.
+        if filetype != "blend" and filetype not in available:
+            continue
+        path = download.download_asset(asset_data, filetype=filetype, api_key=api_key, directory=directory)
+        if path:
+            return path
+    return None
 
 
-def iterate_assets(
-    assets: list[dict[str, Any]],
-    api_key: str = "",
-    binary_path: str = "",
-) -> None:
-    """Iterate over assets and generate PRXC outputs for each.
+def _record_failure(asset_data: dict[str, Any], error: str, api_key: str) -> None:
+    """Store why the generation failed, so bulk runs do not pick the asset again.
 
     Args:
-        assets: A list of asset dictionaries to process.
-        api_key: API key for authenticated server operations.
-        binary_path: Absolute path to the Blender executable for background tasks.
+        asset_data: Asset metadata returned from the search API.
+        error: What went wrong.
+        api_key: API key used for authenticated operations.
     """
+    logger.error("Proxor generation failed for asset %s: %s", asset_data["id"], error)
+    if SKIP_UPDATE:
+        return
+    if not upload.patch_individual_parameter(
+        asset_id=asset_data["id"],
+        param_name=PARAM_ERROR,
+        param_value=error,
+        api_key=api_key,
+    ):
+        logger.warning("Server did not store %s for asset %s", PARAM_ERROR, asset_data["id"])
+
+
+def _publish(asset_data: dict[str, Any], files: list[dict[str, Any]], api_key: str) -> None:
+    """Upload the proxor, or keep it locally when SKIP_UPDATE is set.
+
+    Args:
+        asset_data: Asset metadata returned from the search API.
+        files: File descriptors written by prxc_bg_blender.py.
+        api_key: API key used for authenticated operations.
+    """
+    if SKIP_UPDATE:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        shutil.copyfile(files[0]["file_path"], _output_path(asset_data))
+        return
+    upload.upload_resolutions(files, asset_data, api_key=api_key)
+    upload.delete_parameter_if_present(asset_data, PARAM_ERROR, api_key=api_key)
+
+
+def generate_prxc(asset_data: dict[str, Any], api_key: str, binary_path: str) -> bool:
+    """Generate and upload the proxor of a single asset.
+
+    Everything downloaded or generated is deleted afterwards, since a full run covers
+    far more data than fits on a disk.
+
+    Args:
+        asset_data: Asset metadata returned from the search API.
+        api_key: API key used for authenticated operations.
+        binary_path: Blender to use; empty picks the newest stable one in BLENDERS_PATH.
+
+    Returns:
+        True when the proxor was generated and published.
+    """
+    with tempfile.TemporaryDirectory(prefix="prxc_", ignore_cleanup_errors=True) as work_dir:
+        blend_path = _download_source(asset_data, api_key, work_dir)
+        if not blend_path:
+            logger.error("Could not download asset %s", asset_data["id"])
+            return False
+
+        result_path = os.path.join(work_dir, "prxc_result.json")
+        # The .blend is only read, never saved, so a newer Blender than the asset's own is safe.
+        bg_run = send_to_bg.send_to_bg(
+            asset_data,
+            asset_file_path=blend_path,
+            temp_folder=work_dir,
+            result_path=result_path,
+            script="prxc_bg_blender.py",
+            binary_path=binary_path,
+            binary_type="NEWEST",
+            timeout_seconds=config.PROXOR_JOB_TIMEOUT_SECONDS or None,
+        )
+        if bg_run.failure or not os.path.exists(result_path):
+            _record_failure(asset_data, bg_run.failure or "no result reported", api_key)
+            return False
+
+        with open(result_path, encoding="utf-8") as f:
+            files = json.load(f)
+        # A failed upload is not recorded: the next run should simply try again.
+        _publish(asset_data, files, api_key)
+    logger.info("Proxor finished for asset %s", asset_data["id"])
+    return True
+
+
+def _bulk_queries() -> list[dict[str, Any]]:
+    """Return the searches that find assets with an outdated or missing proxor."""
+    common = {
+        "asset_type": ASSET_TYPES,
+        "order": "-created",
+        "verification_status": "validated",
+        f"{PARAM_ERROR}_isnull": True,
+        **(config.CUSTOM_SEARCH_PARAMS or {}),
+    }
+    return [
+        {**common, f"{PARAM_LAST_UPLOAD}_lt": config.PROXOR_CUTOFF_DATE},
+        {**common, f"{PARAM_LAST_UPLOAD}_isnull": True},
+    ]
+
+
+def find_assets() -> Iterator[Asset]:
+    """Yield the assets to process, each once and at most MAX_ASSET_COUNT.
+
+    One search returns at most 10,000 results, so a bulk run searches again after
+    working through them, until nothing new turns up.
+
+    Yields:
+        Asset: Metadata from the search API.
+    """
+    if config.ASSET_BASE_IDS:
+        queries = [{"asset_base_id": base_id} for base_id in config.ASSET_BASE_IDS]
+    else:
+        queries = _bulk_queries()
+
+    seen: set[str] = set()
+    found_new = True
+    while found_new:
+        found_new = False
+        for query in queries:
+            # The whole list is fetched first: finished assets leave the search, which would shift later pages.
+            assets = search.get_search_paginated(
+                query,
+                max_results=config.MAX_ASSET_COUNT,
+                api_key=config.BLENDERKIT_API_KEY,
+            )
+            for asset in assets:
+                if asset["assetBaseId"] in seen:
+                    continue
+                if len(seen) >= config.MAX_ASSET_COUNT:
+                    return
+                seen.add(asset["assetBaseId"])
+                found_new = True
+                yield asset
+
+
+def process_assets(assets: Iterator[dict[str, Any]], api_key: str, binary_path: str) -> Counter[str]:
+    """Generate the proxors of all assets, several at a time.
+
+    No asset is started once config.PROCESS_TIME_BUDGET_SECONDS have passed.
+
+    Args:
+        assets: The assets to process.
+        api_key: API key used for authenticated operations.
+        binary_path: Blender to use; empty picks the newest stable one in BLENDERS_PATH.
+
+    Returns:
+        How many assets were done, failed and skipped.
+    """
+    budget = config.PROCESS_TIME_BUDGET_SECONDS
+    deadline = time.monotonic() + budget
+    counts: Counter[str] = Counter()
+    lock = threading.Lock()
+
+    def within_budget() -> Iterator[dict[str, Any]]:
+        for asset in assets:
+            if budget and time.monotonic() > deadline:
+                logger.info("Time budget of %d s used up; the rest waits for the next run", budget)
+                return
+            yield asset
+
+    def work(asset_data: dict[str, Any]) -> None:
+        outcome = FAILED
+        try:
+            if SKIP_UPDATE and not config.ASSET_BASE_IDS and os.path.exists(_output_path(asset_data)):
+                outcome = SKIPPED
+            elif generate_prxc(asset_data, api_key, binary_path):
+                outcome = DONE
+        except Exception:
+            logger.exception("Proxor job crashed for asset %s", asset_data.get("id"))
+        with lock:
+            counts[outcome] += 1
+            logger.info(
+                "Progress: %d done, %d failed, %d skipped (%s %s: %s)",
+                counts[DONE],
+                counts[FAILED],
+                counts[SKIPPED],
+                asset_data.get("name"),
+                asset_data.get("assetBaseId"),
+                outcome,
+            )
+
     concurrency.run_asset_threads(
-        assets,
-        worker=generate_prxc,
-        worker_kwargs={
-            "api_key": api_key,
-            "binary_path": binary_path,
-        },
-        asset_arg_position=0,
-        max_concurrency=2,
+        within_budget(),
+        worker=work,
+        max_concurrency=config.PROXOR_MAX_CONCURRENCY,
         logger=logger,
     )
+    return counts
 
 
 def main() -> None:
-    """Entry point for running the PRXC generation workflow.
+    """Regenerate the proxors of the requested assets, or of the whole backlog."""
+    if not os.path.exists(PROXOR_GENERATOR):
+        logger.error("bk_proxor is missing, run: git submodule update --init")
+        sys.exit(1)
 
-    Reads configuration from environment variables, searches for assets, and
-    triggers generation for each asset.
-    """
-    asset_base_id = config.ASSET_BASE_ID
-
-    if asset_base_id is not None:  # Single asset handling - for asset validation hook
-        params = {
-            "asset_base_id": asset_base_id,
-            "asset_type": "model",
-        }
-    else:  # None asset specified - will run on 100 unprocessed assets - for nightly jobs
-        params = {
-            "asset_type": "model",
-            "order": "-created",
-            "verification_status": "validated",
-            # Assets which do not have generated PRXC files
-            f"{PARAM_DATE}_isnull": True,
-        }
-
-    assets = search.get_search_paginated(
-        params,
-        page_size=min(config.MAX_ASSET_COUNT, PAGE_SIZE_LIMIT),
-        max_results=config.MAX_ASSET_COUNT,
+    counts = process_assets(
+        find_assets(),
         api_key=config.BLENDERKIT_API_KEY,
+        binary_path="" if config.BLENDERS_PATH else config.BLENDER_PATH,
     )
-    logger.info("Found %s assets for PRXC conversion", len(assets))
-    for i, asset in enumerate(assets):
-        logger.info("%s %s ||| %s ||| %s", i + 1, asset.get("name"), asset.get("assetType"), asset.get("assetBaseId"))
-
-    iterate_assets(
-        assets,
-        api_key=config.BLENDERKIT_API_KEY,
-        binary_path=config.BLENDER_PATH,
-    )
+    logger.info("Finished: %d done, %d failed, %d skipped", counts[DONE], counts[FAILED], counts[SKIPPED])
+    if SKIP_UPDATE:
+        logger.info("SKIP_UPDATE is set, nothing was uploaded; files are in %s", OUTPUT_DIR)
 
 
 if __name__ == "__main__":

@@ -100,6 +100,7 @@ uv sync --group dev  # Install dev dependencies
 ### Main Processing Scripts
 - `generate_gltf.py` - Convert assets to GLTF format for various target platforms
 - `generate_resolutions.py` - Generate different resolution variants of assets
+- `generate_proxors.py` - Regenerate missing and outdated proxors (`.prxc` placement previews); needs `git submodule update --init`
 - `generate_validations.py` - Validate asset integrity and compatibility
 - `render_thumbnail.py` - Generate thumbnail images for assets
 - `clean_manufacturer_tags.py` - Validate and clean manufacturer/designer metadata

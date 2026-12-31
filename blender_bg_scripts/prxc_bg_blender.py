@@ -2,16 +2,13 @@
 
 Pipeline:
 1. ``send_to_bg.send_to_bg(..., script="prxc_bg_blender.py")`` opens the
-   asset's .blend file (already unpacked by ``unpack_asset_bg.py``) and
-   passes a JSON datafile via ``sys.argv[-1]``.
-2. This script imports the vendored :mod:`bl_proxor` package living in
-   the same ``blender_bg_scripts`` directory (no BlenderKit addon
-   required) and runs ``generate_proxor_multi`` on every MESH object in
-   the scene.
+   asset's .blend file and passes a JSON datafile via ``sys.argv[-1]``.
+2. This script imports :mod:`bk_proxor` from the git submodule in the
+   repository root (no add-on required) and runs ``generate_proxor_multi``
+   on every object that can show a surface.
 3. The resulting payload is written as a quantised .prxc file named
    ``<assetBaseId>.prxc`` into ``temp_folder`` (the directory that holds
-   the JSON datafile, which is the same temp folder ``send_to_bg`` cleans
-   up after upload).
+   the JSON datafile; ``generate_proxors.py`` deletes it after upload).
 4. A ``[{type, index, file_path}]`` descriptor is written to the
    ``result_filepath`` provided in the datafile so the calling Python
    process (``generate_proxors.py``) can hand it to
@@ -28,43 +25,51 @@ from typing import Any
 
 import bpy  # type: ignore
 
-# Add this directory to sys.path so the vendored ``bl_proxor`` package is
-# importable, and the parent directory so ``blenderkit_server_utils``
-# (used for shared logger config) is importable.
+# The repository root holds the bk_proxor submodule and blenderkit_server_utils.
 dir_path = os.path.dirname(os.path.realpath(__file__))
-if dir_path not in sys.path:
-    sys.path.insert(0, dir_path)
 parent_path = os.path.join(dir_path, os.path.pardir)
 if parent_path not in sys.path:
     sys.path.append(parent_path)
 
-from blenderkit_server_utils import log  # noqa: E402, I001
-from bl_proxor import generate as proxor_generate  # noqa: E402
-from bl_proxor import prx_format as proxor_prx_format  # noqa: E402
-
+from bk_proxor import prx_format as proxor_prx_format  # noqa: E402
+from bk_proxor._blender import generate as proxor_generate  # noqa: E402
+from bk_proxor._blender import simplify as proxor_simplify  # noqa: E402
+from blenderkit_server_utils import log  # noqa: E402
 
 logger = log.create_logger(__name__)
 
 
-def _collect_mesh_objects() -> list[bpy.types.Object]:
-    """Return all MESH-type objects from all scenes in the current .blend.
+def _collect_objects() -> list[bpy.types.Object]:
+    """Return all objects that can show a surface, from all scenes, meshes first.
 
-    We deliberately do not filter by collection or selection: an unpacked
-    BlenderKit asset typically has every model object linked into the
-    main scene already.
+    Curves, text and collection instances count too; the generator leaves out
+    what is hidden in the viewport, and we leave out what is not rendered, such
+    as boolean cutters, unless that is all there is. The first object names the proxor and gives it its colour.
+    We deliberately do not filter by collection or selection: a BlenderKit
+    asset has every model object linked into the main scene already.
     """
-    mesh_objects: list[bpy.types.Object] = []
+    objects: list[bpy.types.Object] = []
     seen: set[int] = set()
     for scene in bpy.data.scenes:
         for obj in scene.objects:
-            if getattr(obj, "type", "") != "MESH":
+            if getattr(obj, "type", "") not in proxor_simplify.GEOMETRY_TYPES:
                 continue
             ptr = obj.as_pointer()
             if ptr in seen:
                 continue
             seen.add(ptr)
-            mesh_objects.append(obj)
-    return mesh_objects
+            objects.append(obj)
+    objects = [obj for obj in objects if not obj.hide_render] or objects
+    return sorted(objects, key=lambda obj: obj.type != "MESH")
+
+
+def _show_rendered_particles(objects: list[bpy.types.Object]) -> None:
+    """Show particle systems as they render; authors turn heavy foliage off in the viewport."""
+    for obj in objects:
+        for modifier in obj.modifiers:
+            if modifier.type == "PARTICLE_SYSTEM":
+                modifier.show_viewport = modifier.show_render
+    bpy.context.view_layer.update()
 
 
 def generate_prxc(data: dict[str, Any]) -> None:
@@ -97,15 +102,16 @@ def generate_prxc(data: dict[str, Any]) -> None:
         logger.error("Missing result_filepath in datafile")
         sys.exit(13)
 
-    mesh_objects = _collect_mesh_objects()
-    if not mesh_objects:
-        logger.error("No MESH objects found in the .blend; nothing to proxorise")
+    objects = _collect_objects()
+    if not objects:
+        logger.error("No objects with a surface found in the .blend; nothing to proxorise")
         sys.exit(20)
 
-    logger.info("Generating proxor payload from %d mesh objects", len(mesh_objects))
+    _show_rendered_particles(objects)
+    logger.info("Generating proxor payload from %d objects", len(objects))
     try:
         payload = proxor_generate.generate_proxor_multi(
-            mesh_objects,
+            objects,
             include_normals=True,
         )
     except Exception:
@@ -121,7 +127,7 @@ def generate_prxc(data: dict[str, Any]) -> None:
         proxor_prx_format.write_prx(
             prxc_path,
             payload,
-            name=mesh_objects[0].name,
+            name=objects[0].name,
             compress=True,
             include_mesh=proxor_generate.EXPORT_INCLUDE_MESH,
             include_lines=proxor_generate.EXPORT_INCLUDE_LINES,

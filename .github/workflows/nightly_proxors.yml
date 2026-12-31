@@ -1,0 +1,52 @@
+name: nightly PROXORS
+
+# Regenerates the proxors (.prxc placement previews) that are missing or older
+# than PROXOR_CUTOFF_DATE (see blenderkit_server_utils/config.py).
+
+on:
+  schedule:
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      asset_base_id:
+        description: 'Asset base ID(s), comma-separated; empty works through the backlog'
+        default: ''
+      max_asset_count:
+        description: 'Maximum number of assets'
+        default: '500'
+      skip_update:
+        description: 'Only generate, upload nothing'
+        type: boolean
+        default: false
+
+concurrency:
+  group: nightly-proxors
+
+env:
+  BLENDERKIT_SERVER: 'https://www.blenderkit.com'
+  BLENDERKIT_API_KEY: '${{ secrets.BLENDERKIT_API_KEY }}'
+  BLENDERS_PATH: '/home/headless/blenders'
+  ASSET_BASE_ID: '${{ inputs.asset_base_id }}'
+  MAX_ASSET_COUNT: "${{ inputs.max_asset_count || '500' }}"
+  SKIP_UPDATE: "${{ inputs.skip_update && 'True' || 'False' }}"
+  PROXOR_MAX_CONCURRENCY: 1
+  # Stop starting assets after 4 h so the job ends before GitHub's 6 h cap.
+  PROCESS_TIME_BUDGET_SECONDS: 14400
+
+jobs:
+  PROXORS:
+    # The multi-version image does not fit the disk of ubuntu-26.04 runners ("no space left on device" while pulling, 3 Nov 2026).
+    runs-on: ubuntu-24.04
+    container: ghcr.io/blenderkit/headless-blender:multi-version
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true # bk_proxor
+      - name: Install lsb-release
+        run: apt-get update && apt-get install -y lsb-release python3-pip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r requirements.txt
+      - name: Regenerate proxors
+        run: python3 generate_proxors.py

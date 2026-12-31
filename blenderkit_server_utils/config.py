@@ -99,6 +99,18 @@ On 2026-10-07 two such runs (Blender 3.5, "Failed to save marked blend file") ne
 and each held its job until GitHub's six-hour cap. Normal runs take seconds.
 """
 
+PROXOR_CUTOFF_DATE: str = os.getenv("PROXOR_CUTOFF_DATE", "2026-12-31")
+"""Proxors uploaded before this date (YYYY-MM-DD) are regenerated.
+
+Raise it whenever a bk_proxor update should reach the existing assets.
+"""
+
+PROXOR_MAX_CONCURRENCY: int = int(os.getenv("PROXOR_MAX_CONCURRENCY", "2"))
+"""Number of assets whose proxors are generated at the same time."""
+
+PROXOR_JOB_TIMEOUT_SECONDS: int = int(os.getenv("PROXOR_JOB_TIMEOUT_SECONDS", "1800"))
+"""Time limit for one Blender run of the proxor job; 0 disables it."""
+
 # DEBUGGING OPTIONS AND SPECIAL MODES
 DEBUG: bool = bool(os.getenv("DEBUG", "False") in ["1", "true", "True"])
 """Modifies behavior for debugging purposes, e.g., shows images when generating captions."""
